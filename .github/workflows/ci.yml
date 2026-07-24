@@ -112,6 +112,7 @@ jobs:
           python3 tests/test-adblock-approval.py
           python3 tests/test-adblock-bot-pages.py
           python3 tests/test-adblock-mitm.py
+          python3 tests/test-http-compat-mitm.py
           python3 tests/test-wloc-mitm.py
           python3 tests/test-wloc-bot.py
           python3 tests/test-wloc-migration.py

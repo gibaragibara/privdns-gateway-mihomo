@@ -42,6 +42,11 @@ iOS 靠描述文件的 OnDemand「探测 `:81` 成功才启用 DoT」(Wi-Fi 与�
 - **查**:`sudo pdg doctor` 的「QUIC 回退」应显示「UDP/443 快速 reject」；`nft list chain inet pdg prerouting` 不应出现 `udp dport 443 drop`。
 - **修**:`sudo pdg restart` 触发幂等迁移，把项目精确规则从 `drop` 改为 `reject`。QUIC 仍被禁用，MITM 不会被 HTTP/3 绕过。
 
+## App 偶发白屏 / 重试后才恢复
+- **先查**:`journalctl -u pdg-wloc -n 100 --no-pager`。若看到 `HTTP/2 protocol error: Received header value surrounded by whitespace`，说明 App 发了边界空格头。
+- **修**:升级到带共享 HTTP/2 兼容层的版本。它只清理值两端的 SP/Tab，其他 h2 安全校验仍开启；不需要为每个 App 单独加排除域名。
+- **仍失败时**:若日志是证书固定、HTTP/3-only 或应用协议错误，再按主机使用 `mitm_exclude_hosts` 旁路；不要全局关闭 HTTP/2 头校验。
+
 ## iOS WhatsApp 发不出 / 一直转圈
 - **根因**:WhatsApp Noise 无 SNI;若 DNS 把域名 black_hole 到本机,mihomo 嗅探不到真实目的。
 - **查**:`grep geosite_wa /etc/mosdns/config.yaml`;`test -f /etc/mosdns/rules/whatsapp.txt`;从内网卡侧 dig `g.whatsapp.net` 应得到**公网真 IP**(不是网关 IP)。

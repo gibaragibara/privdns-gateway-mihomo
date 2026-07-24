@@ -58,6 +58,12 @@ PrivDNS Gateway 在不运行 Egern、Loon 或 Surge 的情况下提供两层去�
 
 普通域名规则在服务器运行时编译为 `/etc/mihomo/rs/__pdg_adblock_reject.mrs`，无法无损转换的少量关键字/IP 规则写入独立 classical provider。已移植插件的精确 MITM 主机优先于宽泛 REJECT，以便路径级规则返回正确的空响应；其他域名仍由 REJECT 直接拦截，不使用 CA。第三方规则、来源 URL、MITM 插件正文、固定 SHA 和所有编译结果只保存在服务器，不提交进仓库；仓库只保存配置格式、转换器和运行时解释器。
 
+## 共享协议兼容层
+
+共享 sidecar 在加载 WLOC 与去广告插件之前安装一个窄范围的 HTTP/2 兼容层。部分移动 App 会在请求头值两端带 SP/Tab；hyper-h2 默认会在任何 addon 收到请求前拒绝这类流，导致白屏或接口重试。兼容层只清理值两端的合法 OWS，然后继续执行 hyper-h2 原有的头名、伪头、authority/path、TE 和连接头校验；不会关闭 `validate_inbound_headers`，也不会把任意控制字符变成可转发内容。
+
+因此遇到这类 App 时优先保持 MITM，既能继续做精确路径改写，也不会因为一个格式不规范的 HTTP/2 头让整条连接失败。只有证书固定或应用协议本身不兼容时，才使用下面的精确 `mitm_exclude_hosts` 旁路。
+
 ## App 兼容旁路
 
 有些插件为了改少数接口，会把 App 的核心 API 整个加入 `[MitM]`。即使某个请求没有命中重写，它仍会由服务端重新建立 TLS，并使用服务器或代理出口；风控严格、证书固定或依赖原网络特征的 App 可能因此白屏。可在服务器私有的 `/etc/privdns-gateway/adblock-sources.json` 中配置精确 MITM 排除和高优先级路由：

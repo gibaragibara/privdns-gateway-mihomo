@@ -14,7 +14,8 @@ scheduled = (ROOT / "deploy/bot/scheduled-update.sh").read_text(encoding="utf-8"
 
 for marker in ("mitmproxy", "wloc_mitm.py", "migrate_wloc.py", "pdg-wloc.service",
                "/var/lib/pdg-wloc/wloc.json", "/etc/mosdns/rules/wloc.txt",
-               "wloc-presets.json", "adblock_mitm.py", "sync_adblock.py",
+               "wloc-presets.json", "adblock_mitm.py", "http_compat_mitm.py",
+               "sync_adblock.py",
                "/var/lib/pdg-wloc/adblock.json", "/etc/mosdns/rules/adblock.txt",
                "/etc/mosdns/rules/force_proxy.txt", "adblock-sources.json"):
     assert marker in install, f"fresh install is missing {marker}"
@@ -59,6 +60,7 @@ assert "NoNewPrivileges=true" in unit and "ProtectSystem=strict" in unit
 assert "MemoryMax=256M" in unit
 assert 'WLOC_STATE = "/var/lib/pdg-wloc/wloc.json"' in bot
 assert 'CONFIG_PATH = "/var/lib/pdg-wloc/wloc.json"' in addon
+assert "--scripts /opt/pdg-bot/http_compat_mitm.py" in unit
 assert "--scripts /opt/pdg-bot/wloc_mitm.py --scripts /opt/pdg-bot/adblock_mitm.py" in unit
 assert 'STATE_PATH = "/var/lib/pdg-wloc/adblock.json"' in adblock_addon
 assert 'RULES_PATH = "/var/lib/pdg-wloc/adblock-rules.json"' in adblock_addon

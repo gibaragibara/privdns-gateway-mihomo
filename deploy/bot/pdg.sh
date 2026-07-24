@@ -764,6 +764,7 @@ cmd_update(){
   install -m755 "$REPO_DIR"/deploy/wloc/wloc_mitm.py        /opt/pdg-bot/
   install -m755 "$REPO_DIR"/deploy/wloc/migrate_wloc.py     /opt/pdg-bot/
   install -m755 "$REPO_DIR"/deploy/mitm/adblock_mitm.py     /opt/pdg-bot/
+  install -m755 "$REPO_DIR"/deploy/mitm/http_compat_mitm.py /opt/pdg-bot/
   install -m755 "$REPO_DIR"/deploy/mitm/sync_adblock.py     /opt/pdg-bot/
   if ! python3 /opt/pdg-bot/sync_adblock.py \
       --sources /etc/privdns-gateway/adblock-sources.json \
