@@ -2410,9 +2410,37 @@ def _fetch_bytes(url):
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read()
 
-def _build_source(url, path):
-    """下载 Surge/Clash 文本 → 写 mihomo classical rule-provider。返回 (条数, 是否纯IP)。"""
-    dom, suf, kw, ip = _fetch_surge(url)
+def _parse_plain_domains(text):
+    """Parse a plain domain list (MetaCubeX geosite *.list) into (exact, suffix).
+
+    Lines may be bare hostnames, "+.example.com"/"*.example.com" suffixes or
+    comments; the Surge/Clash classical syntax is not used in this format.
+    """
+    domains, suffixes = [], []
+    for raw in str(text).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        suffix = False
+        if line.startswith("+.") or line.startswith("*."):
+            suffix = True
+            line = line[2:]
+        elif line.startswith("."):
+            suffix = True
+            line = line[1:]
+        line = line.rstrip(".").lower()
+        if not line or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", line):
+            continue
+        (suffixes if suffix else domains).append(line)
+    return domains, suffixes
+
+def _build_source(url, path, fmt="classical"):
+    """下载规则文本 → 写 mihomo classical rule-provider。返回 (条数, 是否纯IP)。"""
+    if fmt == "source":
+        dom, suf = _parse_plain_domains(_fetch_bytes(url).decode("utf-8", "ignore"))
+        kw, ip = [], []
+    else:
+        dom, suf, kw, ip = _fetch_surge(url)
     if not (dom or suf or kw or ip):
         raise ValueError("没解析出规则(支持 DOMAIN/-SUFFIX/-KEYWORD/IP-CIDR)")
     payload = []
@@ -2644,7 +2672,8 @@ def refresh_rulesets():
             info["path"] = os.path.join(RS_DIR, name + ".yaml")
         tmp = info["path"] + ".new"
         try:
-            info["count"] = _build_source(info["url"], tmp)[0]   # 先写临时文件
+            info["count"] = _build_source(
+                info["url"], tmp, info.get("format", "classical"))[0]   # 先写临时文件
             n += 1
         except Exception as e:  # noqa: BLE001
             print("refresh rs", name, e)

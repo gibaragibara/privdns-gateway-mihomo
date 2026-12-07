@@ -201,4 +201,66 @@ assert adblock.json_set(value, "a.items[1].x", 9)
 assert adblock.json_delete(value, "a.items[0]")
 assert value == {"a": {"items": [{"x": 9}]}}
 
+# jq 1.6 normalization: optional else, trailing commas, and stage isolation.
+norm_if = adblock.normalize_jq_program(
+    'if .data.items then .data.items |= map(select(.ad == null)) end'
+)
+assert "else ." in norm_if
+norm_comma = adblock.normalize_jq_program(
+    '.data |= ({ "ok": true, "items": [1, 2,] })'
+)
+assert ",}" not in norm_comma.replace(" ", "") and ",]" not in norm_comma.replace(" ", "")
+norm_var = adblock.normalize_jq_program(
+    '.x as $v | .y = $v'
+)
+assert norm_var.count("catch $__pdg_in") == 1, "top-level variable binding must stay in one try block"
+
+if adblock.shutil.which("jq"):
+    # Multi-stage pipeline: stage 2 hits null, stage 1's ad filtering survives.
+    prog = '.data.rows |= map(select(.ad != true)) | .data.banner |= map(select(.keep))'
+    res = adblock.run_jq(
+        {"data": {"rows": [{"id": 1, "ad": True}, {"id": 2}], "banner": None}},
+        prog,
+    )
+    assert res == {"data": {"rows": [{"id": 2}], "banner": None}}
+    # jq 1.7 if-without-else and trailing comma execute cleanly on jq 1.6+.
+    prog17 = 'if .data.items then .data.items = [{"id": 1,}] end'
+    assert adblock.run_jq({"data": {"items": [9]}}, prog17) == {"data": {"items": [{"id": 1}]}}
+    assert adblock.run_jq({}, prog17) == {}
+    # Unhandled null object key does not error or corrupt JSON into an error string.
+    assert adblock.run_jq({}, '.data |= with_entries(.value = [])') == {}
+
+# Empty response bodies skip JSON actions cleanly without logging warnings.
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    state = root / "adblock.json"
+    rules = root / "rules.json"
+    state.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+    rules.write_text(json.dumps({
+        "hosts": ["api.example.com"],
+        "rules": [
+            {"pattern": r"^https://api\.example\.com/empty", "action": "response-body-json-del",
+             "arguments": {"values": ["data.ad"]}, "source": "test", "hosts": ["api.example.com"]},
+            {"pattern": r"^https://api\.example\.com/grpc", "action": "mock-response-body",
+             "arguments": {"status": 200, "content_type": "text", "body": "AAAAAAA=", "base64": True},
+             "source": "test", "hosts": ["api.example.com"]},
+        ],
+    }), encoding="utf-8")
+    addon = adblock.AdblockAddon(str(state), str(rules), response_factory)
+    empty_flow = Flow(path="/empty", response=Response(200, b""))
+    warn_log = LegacyMitmLog()
+    prev_ctx = adblock.MITM_CTX
+    adblock.MITM_CTX = type("Context", (), {"log": warn_log})()
+    try:
+        addon.response(empty_flow)
+    finally:
+        adblock.MITM_CTX = prev_ctx
+    assert warn_log.warnings == [], f"empty body should not warn: {warn_log.warnings}"
+
+    grpc_flow = Flow(path="/grpc", headers={"Content-Type": "application/grpc"})
+    addon.request(grpc_flow)
+    assert grpc_flow.response is not None
+    assert grpc_flow.response.headers["content-type"] == "application/grpc"
+    assert grpc_flow.response.content == b"\x00\x00\x00\x00\x00"
+
 print("adblock-mitm regression OK")

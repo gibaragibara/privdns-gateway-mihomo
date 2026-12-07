@@ -2,6 +2,13 @@
 
 本项目无正式版本号,按日期记录主要变化;完整提交见 git 历史。
 
+## 2026-12-07 — v1.4.9(共享 MITM 规则解析与 jq 兼容性修复)
+
+- 合入 Loon 3.5 JS 风格 `[Rewrite]`/`[Script]` 解析支持与 Bot 朴素域名列表规则集解析，保持与生产环境一致；空 `response.json.jq("")` 视为 no-op 不再误报不支持。
+- 增强 `sync_adblock.py` 主机提取：支持字符类主机正则（如 `ap[ip].example.com`）并在正则 authority 无法枚举时仅匹配模块显式声明的精确主机（不扩大 MITM 范围）；过滤 `[MitM]` 中的纯 IP 字面量，避免进入 `mosdns`/`mihomo` 域名表。
+- 增强 `adblock_mitm.py` 运行时 `jq` 兼容层：自动为缺少 `else` 的 `if ... then ... end` 补全 `else .` 并移除对象/数组尾逗号以兼容 Debian 12 的 `jq 1.6`；将顶层 `|` 管道拆分为独立 `try ... catch` 阶段（保留原始输入，并尊重顶层 `as $var` 作用域），避免单个字段为 `null` 导致整条去广告规则跳过。
+- 空响应体跳过 JSON 改写不再刷 JSON 解析告警；仅在 JSON 内容实际变化时才回写响应；对 `application/grpc` 请求的 base64 `mock-response-body` 保留 `application/grpc` Content-Type。
+
 ## 2026-07-24 — v1.4.4(QUIC 快速回退兼容)
 
 - 修复旧防火墙把手机源 UDP/443 静默 `drop` 后，NIKKE 等 QUIC-first App 无法及时回落 TCP、直接提示网络错误的问题；改为立即 `reject`，仍然禁止 QUIC 并保留 MITM 可见性。

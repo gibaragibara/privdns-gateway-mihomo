@@ -552,4 +552,34 @@ except sync.CompileError:
 else:
     raise AssertionError("unsafe jq capability must be rejected")
 
+# Loon 3.5 JS-style syntax, character-class & exact-host regex matching, and IP filtering.
+LOON35_MODULE = r'''
+#!name=loon35-test
+[Rewrite]
+request if ${url} ~= /^https:\/\/ap[ip]\.example\.com\/ad$/i then reject_dict()
+request if ${url} ~= /^https:\/\/node\d?-api\.example\.com\/dns\?/i then reject(200)
+response if ${url} ~= /^https:\/\/api\.example\.com\/feed\?/i then response.json.delete(["$.data.ad", "$.data.promo"])
+response if ${url} ~= /^https:\/\/api\.example\.com\/empty\?/i then response.json.jq("")
+response if ${url} ~= /^https:\/\/api\.example\.com\/mock$/i then response.body.mock("text", "AAAAAAA=", 200, true)
+response if ${url} ~= /^https:\/\/api\.example\.com\/mock$/i then response.header.add("grpc-status", "0")
+request if ${url} ~= /^https:\/\/undeclared\.example\.com\/ad$/i then reject(404)
+[Script]
+response if ${url} ~= /^https:\/\/api\.example\.com\/script$/i then script("https://example.com/s.js")
+[MitM]
+hostname=198.51.100.10, api.example.com, app.example.com, node2-api.example.com
+'''
+parsed35 = sync.parse_module(LOON35_MODULE, "loon35", "https://example.com/loon35.lpx")
+assert "198.51.100.10" not in parsed35["hosts"], "pure IP literals must not enter MITM host list"
+assert parsed35["stats"]["skipped_hosts"] == 1
+assert parsed35["hosts"] == ["api.example.com", "app.example.com", "node2-api.example.com"]
+assert parsed35["stats"]["unsupported_rewrites"] == 0, "empty response.json.jq should be a no-op"
+assert parsed35["stats"]["unreachable_rewrites"] == 1, "undeclared host must remain unreachable"
+assert parsed35["stats"]["script_declarations"] == 1
+by_action = {r["action"]: r for r in parsed35["rules"]}
+assert by_action["reject-dict"]["hosts"] == ["api.example.com", "app.example.com"]
+assert by_action["reject-200"]["hosts"] == ["node2-api.example.com"]
+assert by_action["response-body-json-del"]["arguments"]["values"] == ["data.ad", "data.promo"]
+assert by_action["mock-response-body"]["arguments"]["base64"] is True
+assert by_action["response-header-add"]["arguments"]["values"] == ["grpc-status", "0"]
+
 print("adblock-sync regression OK")

@@ -69,6 +69,16 @@ HOST_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
+
+
+def _is_valid_host(value):
+    if not HOST_RE.fullmatch(value):
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return True
+    return False
 DOMAIN_TOKEN_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9_](?:[a-z0-9_.-]{0,251}[a-z0-9_])?$"
 )
@@ -129,6 +139,262 @@ def _tokens(arguments):
         return shlex.split(arguments, posix=True)
     except ValueError as exc:
         raise CompileError(f"invalid rewrite arguments: {exc}") from exc
+
+
+JS_REWRITE_RE = re.compile(
+    r"^(request|response)\s+if\s+\$\{url\}\s*~=\s*/(.+)/([a-z]*)\s+then\s+(.+)$"
+)
+JS_SCRIPT_RE = re.compile(
+    r"^(request|response)\s+if\s+\$\{url\}\s*~=\s*/(.+)/([a-z]*)\s+then\s+"
+    r"script\(\s*\"([^\"]+)\""
+)
+JS_CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)\s*$", re.S)
+
+
+def _js_pattern(pattern, flags):
+    """Translate a JS regex literal body into a Python regex string."""
+    value = str(pattern).replace("\\/", "/")
+    modifiers = "".join(char for char in "ims" if char in flags)
+    if modifiers:
+        value = f"(?{modifiers})" + value
+    re.compile(value)
+    return value
+
+
+def _js_string(token):
+    token = token.strip()
+    if not token or token[0] not in "\"'":
+        raise CompileError("expected a string literal")
+    if token[0] == '"':
+        try:
+            return json.loads(token)
+        except json.JSONDecodeError:
+            pass
+    body = token[1:-1]
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f",
+               "v": "\v", "0": "\0", "\\": "\\", "'": "'", '"': '"', "/": "/"}
+    result = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\" and index + 1 < len(body):
+            nxt = body[index + 1]
+            if nxt == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[index + 2:index + 6]):
+                result.append(chr(int(body[index + 2:index + 6], 16)))
+                index += 6
+                continue
+            result.append(escapes.get(nxt, nxt))
+            index += 2
+        else:
+            result.append(char)
+            index += 1
+    return "".join(result)
+
+
+def _split_js_args(text):
+    """Split a JS call argument list on top-level commas."""
+    args = []
+    buffer = []
+    depth = 0
+    quote = None
+    regex = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            buffer.append(char)
+            if char == "\\" and index + 1 < length:
+                buffer.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if regex:
+            buffer.append(char)
+            if char == "\\" and index + 1 < length:
+                buffer.append(text[index + 1])
+                index += 2
+                continue
+            if char == "/":
+                index += 1
+                while index < length and text[index].isalpha():
+                    buffer.append(text[index])
+                    index += 1
+                regex = False
+                continue
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "/" and not "".join(buffer).strip():
+            regex = True
+            buffer.append(char)
+            index += 1
+            continue
+        if char in "[{(":
+            depth += 1
+        elif char in "]})":
+            depth -= 1
+        elif char == "," and depth == 0:
+            args.append("".join(buffer).strip())
+            buffer = []
+            index += 1
+            continue
+        buffer.append(char)
+        index += 1
+    tail = "".join(buffer).strip()
+    if tail:
+        args.append(tail)
+    if quote is not None or regex or depth != 0:
+        raise CompileError("unbalanced JS call arguments")
+    return args
+
+
+def _parse_js_value(token):
+    value = token.strip()
+    if not value:
+        raise CompileError("empty JS argument")
+    if value[0] in "\"'":
+        return _js_string(value)
+    if value in {"true", "false"}:
+        return value == "true"
+    if value == "null":
+        return None
+    if value.startswith("["):
+        if not value.endswith("]"):
+            raise CompileError("unterminated JS array argument")
+        inner = value[1:-1].strip()
+        return [_parse_js_value(part) for part in _split_js_args(inner)] if inner else []
+    if value.startswith("{"):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise CompileError("invalid JS object argument") from exc
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    if re.fullmatch(r"-?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?", value):
+        return float(value)
+    if value.startswith("/"):
+        return value
+    return value
+
+
+def _new_action(phase, name, args, external_jq):
+    """Map a Loon 3.5 action call onto the internal declarative action set."""
+    if phase == "request":
+        if name == "reject":
+            if not args:
+                return "reject", {}
+            if len(args) == 1 and isinstance(args[0], int):
+                return ("reject-200" if args[0] == 200 else "reject"), {}
+            raise CompileError("reject accepts only an optional status code")
+        if name == "reject_dict":
+            return "reject-dict", {}
+        if name == "reject_img":
+            return "reject-img", {}
+        raise CompileError(f"unsupported action {name}")
+    if name == "response.body.mock":
+        if not 2 <= len(args) <= 4:
+            raise CompileError("response.body.mock expects 2 to 4 arguments")
+        content_type = str(args[0])
+        if content_type not in {"text", "json", "html", "binary"}:
+            raise CompileError("invalid mock content type")
+        body = str(args[1])
+        status = int(args[2]) if len(args) > 2 else 200
+        encoded = bool(args[3]) if len(args) > 3 else False
+        if not 100 <= status <= 599:
+            raise CompileError("invalid mock status code")
+        if encoded:
+            try:
+                base64.b64decode(body, validate=True)
+            except ValueError as exc:
+                raise CompileError("invalid base64 mock body") from exc
+        return "mock-response-body", {
+            "status": status, "content_type": content_type,
+            "body": body, "base64": encoded,
+        }
+    if name == "response.body.replace":
+        if len(args) != 2:
+            raise CompileError("response.body.replace expects pattern and replacement")
+        literal = re.fullmatch(r"/(.+)/([a-z]*)", str(args[0]), re.S)
+        if not literal:
+            raise CompileError("response.body.replace pattern is not a regex literal")
+        replacement = args[1]
+        if not isinstance(replacement, str):
+            raise CompileError("response.body.replace replacement must be a string")
+        return "response-body-replace-regex", {
+            "pattern": _js_pattern(literal.group(1), literal.group(2)),
+            "replacement": replacement,
+        }
+    if name == "response.header.add":
+        values = [str(value) for value in args]
+        if not values or len(values) % 2:
+            raise CompileError("response.header.add requires name/value pairs")
+        return "response-header-add", {"values": values}
+    if name == "response.json.delete":
+        paths = []
+        for value in args:
+            items = value if isinstance(value, list) else [value]
+            for item in items:
+                path = str(item).strip()
+                if path.startswith("$."):
+                    path = path[2:]
+                elif path.startswith("$["):
+                    path = path[1:]
+                if path:
+                    paths.append(path)
+        if not paths:
+            raise CompileError("response.json.delete requires at least one path")
+        return "response-body-json-del", {"values": paths}
+    if name == "response.json.jq":
+        if len(args) != 1:
+            raise CompileError("response.json.jq expects one program")
+        if not str(args[0]).strip():
+            return None, {}
+        return "response-body-json-jq", {"program": _validate_jq_program(str(args[0]))}
+    if name == "response.json.jq_file":
+        if len(args) != 1:
+            raise CompileError("response.json.jq_file expects one URL")
+        url = _https_url(args[0], "jq-path")
+        if url not in external_jq:
+            raise CompileError("external jq program is not pinned or changed")
+        return "response-body-json-jq", {"program": external_jq[url]}
+    if name == "response.json.replace":
+        if len(args) != 2:
+            raise CompileError("response.json.replace expects paths and values")
+        if isinstance(args[0], list):
+            if not isinstance(args[1], list) or len(args[0]) != len(args[1]):
+                raise CompileError("replacement paths and values must align")
+            pairs = [[str(path), _scalar(value) if isinstance(value, str) else value]
+                     for path, value in zip(args[0], args[1])]
+        else:
+            value = args[1]
+            pairs = [[str(args[0]), _scalar(value) if isinstance(value, str) else value]]
+        return "response-body-json-replace", {"pairs": pairs}
+    raise CompileError(f"unsupported action {name}")
+
+
+def _parse_new_rewrite(line, external_jq):
+    match = JS_REWRITE_RE.match(line.strip())
+    if not match:
+        return None
+    phase, raw_pattern, flags, call = match.groups()
+    pattern = _js_pattern(raw_pattern, flags)
+    call_match = JS_CALL_RE.match(call.strip())
+    if not call_match:
+        raise CompileError("invalid Loon 3.5 action call")
+    name, raw_args = call_match.group(1), call_match.group(2)
+    args = [_parse_js_value(token) for token in _split_js_args(raw_args)]
+    action, arguments = _new_action(phase, name, args, external_jq)
+    if action is None:
+        return None
+    return pattern, action, arguments, 1 if name == "response.json.jq_file" else 0
 
 
 def _https_url(value, label="resource"):
@@ -319,6 +585,22 @@ def _conversion_arguments(action, arguments):
 def _script_declarations(lines):
     scripts = []
     for line in lines:
+        new_match = JS_SCRIPT_RE.match(line)
+        if new_match:
+            phase, raw_pattern, _flags, script_url = new_match.groups()
+            # Script patterns are only used as lookup keys for pinned
+            # conversion entries, which keep the original Loon spelling.
+            pattern = raw_pattern
+            try:
+                re.compile(pattern)
+            except re.error:
+                pattern = ""
+            scripts.append({
+                "phase": phase,
+                "pattern": pattern,
+                "script_url": script_url,
+            })
+            continue
         fields = line.split(None, 2)
         if not fields or fields[0] not in {"http-request", "http-response"}:
             continue
@@ -376,7 +658,7 @@ def _module_host_scope(lines):
                           and re.fullmatch(r"(?=.{1,253}$)[a-z0-9*?](?:[a-z0-9.*?-]*"
                                            r"[a-z0-9*?])?", host)
                           and "." in host and ".." not in host)
-            if not HOST_RE.fullmatch(host) and not valid_glob:
+            if not _is_valid_host(host) and not valid_glob:
                 skipped += 1
                 continue
             if wildcard:
@@ -425,6 +707,18 @@ def _expand_literal_host_regex(expression, limit=64):
                 group = parse_group(stop=True)
                 current = combine(current, group)
                 continue
+            if char == "[":
+                end = expression.find("]", position + 1)
+                if end < 0 or end == position + 1:
+                    raise CompileError("unterminated or empty hostname character class")
+                chars = expression[position + 1:end]
+                if (chars.startswith("^") or "\\" in chars
+                        or any(not (c.isascii() and (c.isalnum() or c in "_"))
+                               for c in chars)):
+                    raise CompileError("hostname character class is not literal-only")
+                position = end + 1
+                current = combine(current, list(dict.fromkeys(chars)))
+                continue
             if char == "\\":
                 position += 1
                 if position >= len(expression) or expression[position] not in ".-_":
@@ -444,22 +738,42 @@ def _expand_literal_host_regex(expression, limit=64):
 
     values = parse_group()
     hosts = {value.lower().rstrip(".") for value in values
-             if HOST_RE.fullmatch(value.lower().rstrip("."))}
+             if _is_valid_host(value.lower().rstrip("."))}
     if not hosts or len(hosts) > limit:
         raise CompileError("hostname regex does not resolve to exact hostnames")
     return hosts
 
 
-def _pattern_literal_hosts(pattern):
+def _pattern_authority(pattern):
     value = str(pattern).replace(r"\/", "/")
     marker = value.find("://")
     if marker < 0:
-        return set()
+        return ""
     authority = value[marker + 3:].split("/", 1)[0]
+    if authority.endswith("$"):
+        authority = authority[:-1]
+    return authority
+
+
+def _pattern_literal_hosts(pattern):
+    authority = _pattern_authority(pattern)
+    if not authority:
+        return set()
     try:
         return _expand_literal_host_regex(authority)
     except CompileError:
         return set()
+
+
+def _pattern_exact_scope_hosts(pattern, exact_hosts):
+    authority = _pattern_authority(pattern)
+    if not authority or not exact_hosts:
+        return set()
+    try:
+        compiled = re.compile(authority, re.IGNORECASE)
+    except re.error:
+        return set()
+    return {host for host in exact_hosts if compiled.fullmatch(host)}
 
 
 def _host_in_suffix(host, suffix):
@@ -480,7 +794,14 @@ def _pattern_target_hosts(pattern, scope, explicit_hosts=()):
     value = str(pattern).replace(r"\/", "/")
     candidates = set(explicit_hosts)
     if "://" in value:
-        candidates.update(_pattern_literal_hosts(pattern))
+        literal = _pattern_literal_hosts(pattern)
+        if literal:
+            candidates.update(literal)
+        else:
+            # Regex authorities such as node\d?-api\.example\.com cannot be
+            # enumerated, but can still match explicitly declared exact hosts
+            # without expanding MITM scope.
+            candidates.update(_pattern_exact_scope_hosts(pattern, scope["exact"]))
     else:
         # A path-only expression may apply to every exact declared host. A
         # wildcard scope still requires explicit exact hosts to avoid broad MITM.
@@ -576,7 +897,7 @@ def _script_conversion_map(conversions, active_resources):
                 normalized_hosts = []
                 for value in explicit_hosts:
                     host = str(value).strip().lower().rstrip(".")
-                    if not HOST_RE.fullmatch(host):
+                    if not _is_valid_host(host):
                         raise CompileError("script conversion host is invalid")
                     if host not in normalized_hosts:
                         normalized_hosts.append(host)
@@ -653,6 +974,28 @@ def parse_module(text, name, source_url="", script_conversions=None, external_jq
     invalid = 0
     imported_external_jq = 0
     for line in sections.get("Rewrite", []):
+        if JS_REWRITE_RE.match(line):
+            try:
+                parsed_new = _parse_new_rewrite(line, external_jq)
+            except (CompileError, re.error):
+                name_match = re.search(
+                    r"\bthen\s+([A-Za-z_][A-Za-z0-9_.]*)", line)
+                unsupported[name_match.group(1) if name_match else "new-syntax"] += 1
+                continue
+            if parsed_new is None:
+                continue
+            pattern, action, parsed, imported = parsed_new
+            imported_external_jq += imported
+            rules.append({
+                "pattern": pattern,
+                "action": action,
+                "arguments": parsed,
+                "source": str(name)[:80],
+            })
+            if len(rules) > MAX_MITM_RULES_PER_SOURCE:
+                raise CompileError(
+                    f"module exceeds the {MAX_MITM_RULES_PER_SOURCE}-rewrite limit")
+            continue
         try:
             pattern, remainder = line.split(None, 1)
             action, _, arguments = remainder.partition(" ")
@@ -867,7 +1210,7 @@ def mitm_excluded_hosts(config):
             host = host.encode("idna").decode("ascii")
         except UnicodeError as exc:
             raise CompileError("invalid excluded MITM hostname") from exc
-        if not HOST_RE.fullmatch(host):
+        if not _is_valid_host(host):
             raise CompileError("invalid excluded MITM hostname")
         hosts.add(host)
     return sorted(hosts)

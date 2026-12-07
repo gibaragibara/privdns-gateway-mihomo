@@ -113,13 +113,220 @@ def json_delete(value, path):
     return False
 
 
+def _tokenize_jq(program):
+    """Split a jq program into (kind, text) tokens preserving whitespace/comments."""
+    tokens = []
+    index = 0
+    length = len(program)
+    while index < length:
+        char = program[index]
+        if char in " \t\r\n":
+            start = index
+            while index < length and program[index] in " \t\r\n":
+                index += 1
+            tokens.append(("ws", program[start:index]))
+            continue
+        if char == "#":
+            start = index
+            while index < length and program[index] != "\n":
+                index += 1
+            tokens.append(("comment", program[start:index]))
+            continue
+        if char == '"':
+            start = index
+            index += 1
+            interp = 0
+            while index < length:
+                c = program[index]
+                if interp == 0:
+                    if c == "\\" and index + 1 < length:
+                        if program[index + 1] == "(":
+                            interp += 1
+                            index += 2
+                            continue
+                        index += 2
+                        continue
+                    index += 1
+                    if c == '"':
+                        break
+                else:
+                    if c == "(":
+                        interp += 1
+                    elif c == ")":
+                        interp -= 1
+                    elif c == '"':
+                        # Nested string inside string interpolation.
+                        index += 1
+                        while index < length:
+                            if program[index] == "\\" and index + 1 < length:
+                                index += 2
+                                continue
+                            ch = program[index]
+                            index += 1
+                            if ch == '"':
+                                break
+                        continue
+                    index += 1
+            tokens.append(("string", program[start:index]))
+            continue
+        if char == "|" and index + 1 < length and program[index + 1] == "=":
+            tokens.append(("op", "|="))
+            index += 2
+            continue
+        if char == "/" and index + 1 < length and program[index + 1] == "/":
+            tokens.append(("op", "//"))
+            index += 2
+            continue
+        if char == "." and index + 1 < length and program[index + 1] == ".":
+            tokens.append(("op", ".."))
+            index += 2
+            continue
+        if char == "$" and index + 1 < length and (
+                program[index + 1].isalpha() or program[index + 1] == "_"):
+            start = index
+            index += 2
+            while index < length and (program[index].isalnum() or program[index] == "_"):
+                index += 1
+            tokens.append(("var", program[start:index]))
+            continue
+        if char.isalpha() or char == "_":
+            start = index
+            index += 1
+            while index < length and (program[index].isalnum() or program[index] == "_"):
+                index += 1
+            tokens.append(("ident", program[start:index]))
+            continue
+        tokens.append(("punct", char))
+        index += 1
+    return tokens
+
+
+def _prev_sig(tokens, idx):
+    for pos in range(idx - 1, -1, -1):
+        if tokens[pos][0] not in ("ws", "comment"):
+            return tokens[pos]
+    return None
+
+
+def _next_sig(tokens, idx):
+    for pos in range(idx + 1, len(tokens)):
+        if tokens[pos][0] not in ("ws", "comment"):
+            return tokens[pos]
+    return None
+
+
+def _is_jq_keyword(tokens, idx, word):
+    if tokens[idx] != ("ident", word):
+        return False
+    prev = _prev_sig(tokens, idx)
+    nxt = _next_sig(tokens, idx)
+    if prev is not None and prev == ("punct", "."):
+        return False
+    if nxt is not None and nxt == ("punct", ":"):
+        return False
+    return True
+
+
+def normalize_jq_program(program):
+    """Normalize jq 1.7 constructs for jq 1.6 and isolate top-level stages.
+
+    - Rewrites `if ... then ... end` (without `else`) to `... else . end`.
+    - Strips trailing commas before `}` or `]` inside object/array literals.
+    - Wraps independent top-level `|` stages in `(try (...) catch .)` so a
+      missing or null field in one stage does not abort earlier/later stages.
+    """
+    tokens = _tokenize_jq(str(program))
+    # Pass 1: jq 1.6 syntax compatibility (trailing commas & optional else).
+    compat = []
+    if_stack = []
+    for idx, tok in enumerate(tokens):
+        if tok == ("punct", ","):
+            nxt = _next_sig(tokens, idx)
+            if nxt is not None and nxt[0] == "punct" and nxt[1] in ("}", "]"):
+                continue
+        if _is_jq_keyword(tokens, idx, "if"):
+            if_stack.append(False)
+        elif _is_jq_keyword(tokens, idx, "else"):
+            if if_stack:
+                if_stack[-1] = True
+        elif _is_jq_keyword(tokens, idx, "end"):
+            if if_stack:
+                has_else = if_stack.pop()
+                if not has_else:
+                    compat.append(("ws", " "))
+                    compat.append(("ident", "else"))
+                    compat.append(("ws", " "))
+                    compat.append(("punct", "."))
+                    compat.append(("ws", " "))
+        compat.append(tok)
+
+    # Pass 2: Split on top-level `|` and wrap independent mutation stages.
+    depth = 0
+    if_depth = 0
+    stages = []
+    current = []
+    for idx, tok in enumerate(compat):
+        if tok[0] == "punct" and tok[1] in ("(", "[", "{"):
+            depth += 1
+        elif tok[0] == "punct" and tok[1] in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif _is_jq_keyword(compat, idx, "if"):
+            if_depth += 1
+        elif _is_jq_keyword(compat, idx, "end"):
+            if_depth = max(0, if_depth - 1)
+        elif tok == ("punct", "|") and depth == 0 and if_depth == 0:
+            stages.append(current)
+            current = []
+            continue
+        current.append(tok)
+    stages.append(current)
+
+    def _has_top_level_binding(stage_tokens):
+        d = 0
+        if_d = 0
+        for i, t in enumerate(stage_tokens):
+            if t[0] == "punct" and t[1] in ("(", "[", "{"):
+                d += 1
+            elif t[0] == "punct" and t[1] in (")", "]", "}"):
+                d = max(0, d - 1)
+            elif _is_jq_keyword(stage_tokens, i, "if"):
+                if_d += 1
+            elif _is_jq_keyword(stage_tokens, i, "end"):
+                if_d = max(0, if_d - 1)
+            elif d == 0 and if_d == 0 and _is_jq_keyword(stage_tokens, i, "as"):
+                return True
+        return False
+
+    grouped = []
+    pos = 0
+    while pos < len(stages):
+        text = "".join(t[1] for t in stages[pos]).strip()
+        if not text:
+            pos += 1
+            continue
+        if _has_top_level_binding(stages[pos]) and pos + 1 < len(stages):
+            rest = ["".join(t[1] for t in s).strip() for s in stages[pos:]]
+            rest = [part for part in rest if part]
+            grouped.append("\n|\n".join(rest))
+            break
+        grouped.append(text)
+        pos += 1
+
+    if not grouped:
+        return "".join(t[1] for t in compat)
+    return "\n|\n".join(
+        f"(. as $__pdg_in | try (\n{stage}\n) catch $__pdg_in)" for stage in grouped
+    )
+
+
 def run_jq(value, program, jq_bin=None):
     jq = jq_bin or shutil.which("jq")
     if not jq:
         raise RuntimeError("jq is not installed")
+    normalized = normalize_jq_program(program)
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
     result = subprocess.run(
-        [jq, "-c", str(program)], input=encoded, stdout=subprocess.PIPE,
+        [jq, "-c", normalized], input=encoded, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, timeout=JQ_TIMEOUT, check=False,
     )
     if result.returncode:
@@ -372,6 +579,10 @@ class AdblockAddon:
                 "json": "application/json", "html": "text/html; charset=utf-8",
                 "text": "text/plain; charset=utf-8",
             }.get(str(arguments.get("content_type", "text")), "application/octet-stream")
+            if (arguments.get("base64") and flow is not None
+                    and _header_value(getattr(flow.request, "headers", {}), "content-type")
+                    .lower().startswith("application/grpc")):
+                content_type = "application/grpc"
             return int(arguments.get("status", 200)), body, {
                 "content-type": content_type, "cache-control": "no-store",
             }
@@ -439,6 +650,8 @@ class AdblockAddon:
                     continue
                 if action in JSON_ACTIONS:
                     if not json_loaded:
+                        if not body or not body.strip():
+                            continue
                         json_value = json.loads(body.decode("utf-8"))
                         json_loaded = True
                     if action == "response-body-json-del":
@@ -450,8 +663,9 @@ class AdblockAddon:
                         for path, value in arguments.get("pairs", []):
                             rule_changed = json_set(json_value, path, value) or rule_changed
                     else:
-                        json_value = run_jq(json_value, arguments["program"])
-                        rule_changed = True
+                        updated = run_jq(json_value, arguments["program"])
+                        rule_changed = (updated != json_value)
+                        json_value = updated
                     changed = rule_changed or changed
                     json_dirty = rule_changed or json_dirty
                     continue
