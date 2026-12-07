@@ -24,7 +24,9 @@ DEFAULT_SOURCES = "/etc/privdns-gateway/adblock-sources.json"
 DEFAULT_OUTPUT = "/var/lib/pdg-wloc/adblock-rules.json"
 DEFAULT_DOMAIN_OUTPUT = "/etc/mihomo/rs/__pdg_adblock_reject.mrs"
 DEFAULT_CLASSICAL_OUTPUT = "/etc/mihomo/rs/__pdg_adblock_reject_classical.yaml"
+DEFAULT_DNS_REJECT_OUTPUT = "/var/lib/pdg-wloc/adblock-dns-reject.txt"
 DEFAULT_MODULE_CACHE = "/var/lib/pdg-wloc/adblock-modules"
+MIN_DNS_KEYWORD_LEN = 4
 USER_AGENT = "Egern/1.22.0 CFNetwork/1498.700.2 Darwin/23.6.0"
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_DOMAIN_SOURCE_BYTES = 16 * 1024 * 1024
@@ -1060,11 +1062,16 @@ def parse_module(text, name, source_url="", script_conversions=None, external_jq
         raise CompileError(
             f"module exceeds the {MAX_MITM_HOSTS_PER_SOURCE}-host limit")
 
+    module_reject_rules, module_allow_domains = _parse_module_rule_section(
+        sections.get("Rule", []))
+
     return {
         "name": str(name)[:80],
         "url": str(source_url),
         "hosts": sorted(active_hosts),
         "rules": executable_rules,
+        "reject_rules": module_reject_rules,
+        "allow_domains": module_allow_domains,
         "stats": {
             "parsed_rewrites": len(rules),
             "supported_rewrites": len(executable_rules),
@@ -1227,6 +1234,9 @@ def compile_sources(config, fetcher=fetch_text, module_cache_dir=None,
     external_jq = _external_jq_programs(jq_pins, active_resources)
     compiled_sources = []
     rules = []
+    module_reject_rules = []
+    seen_module_reject = set()
+    allow_domains = {"full:" + host for host in configured_exclusions}
     declared_hosts = set()
     seen_rules = set()
     failures = list(resource_failures)
@@ -1307,6 +1317,11 @@ def compile_sources(config, fetcher=fetch_text, module_cache_dir=None,
             if approved_digest:
                 source_summary["sha256"] = approved_digest
             compiled_sources.append(source_summary)
+            for reject_rule in module.get("reject_rules", []):
+                if reject_rule not in seen_module_reject:
+                    seen_module_reject.add(reject_rule)
+                    module_reject_rules.append(reject_rule)
+            allow_domains.update(module.get("allow_domains", []))
             if not module["rules"]:
                 continue
             declared_hosts.update(module["hosts"])
@@ -1363,6 +1378,8 @@ def compile_sources(config, fetcher=fetch_text, module_cache_dir=None,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "hosts": sorted(hosts),
         "excluded_hosts": sorted(excluded_hosts),
+        "allow_domains": sorted(allow_domains),
+        "module_reject_rules": module_reject_rules,
         "rules": rules,
         "sources": compiled_sources,
         "failures": failures,
@@ -1393,6 +1410,43 @@ def _domain_pattern(value):
             or ".." in value or not any(char in value for char in "*?")):
         raise CompileError("invalid wildcard domain")
     return value
+
+
+def _parse_module_rule_section(lines):
+    """Extract safe classical REJECT rules and DIRECT/PROXY domain exemptions from [Rule]."""
+    reject_rules = []
+    seen_reject = set()
+    allow_domains = []
+    seen_allow = set()
+    for raw in lines:
+        cleaned = re.split(r"\s*(?:#|//)", str(raw), maxsplit=1)[0].strip()
+        if not cleaned or cleaned.startswith((";", "!")):
+            continue
+        fields = [field.strip() for field in cleaned.split(",")]
+        if len(fields) < 3:
+            continue
+        kind = fields[0].upper()
+        if kind not in CLASSICAL_TYPES:
+            continue
+        policy = fields[2].upper()
+        if policy == "REJECT" or policy.startswith("REJECT-"):
+            try:
+                rule = _classical_rule(cleaned)
+            except CompileError:
+                continue
+            if rule not in seen_reject:
+                seen_reject.add(rule)
+                reject_rules.append(rule)
+        elif policy in {"DIRECT", "PROXY"} and kind in {"DOMAIN", "DOMAIN-SUFFIX"}:
+            try:
+                token = _domain_token(fields[1].lstrip("+."))
+            except CompileError:
+                continue
+            entry = ("domain:" if kind == "DOMAIN-SUFFIX" else "full:") + token
+            if entry not in seen_allow:
+                seen_allow.add(entry)
+                allow_domains.append(entry)
+    return reject_rules, allow_domains
 
 
 def _classical_rule(line):
@@ -1634,6 +1688,60 @@ def compile_domain_sources(config, fetcher=fetch_domain_text):
     }
 
 
+def build_mosdns_reject_lines(rules):
+    """Build mosdns domain_set entries from classical REJECT rules."""
+    lines = []
+    seen = set()
+    for rule in rules:
+        fields = str(rule).split(",")
+        kind = fields[0]
+        value = fields[1] if len(fields) > 1 else ""
+        if not value:
+            continue
+        if kind == "DOMAIN":
+            entry = "full:" + value
+        elif kind == "DOMAIN-SUFFIX":
+            entry = "domain:" + value
+        elif kind == "DOMAIN-WILDCARD":
+            if value.startswith("*.") and not any(ch in value[2:] for ch in "*?"):
+                entry = "domain:" + value[2:]
+            else:
+                continue
+        elif kind == "DOMAIN-KEYWORD":
+            if len(value) < MIN_DNS_KEYWORD_LEN or any(ch.isspace() for ch in value):
+                continue
+            entry = "keyword:" + value
+        else:
+            continue
+        if entry not in seen:
+            seen.add(entry)
+            lines.append(entry)
+    return lines
+
+
+def atomic_write_lines(path, lines, mode=0o644, owner=None):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".adblock-lines-", dir=directory, text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            if lines:
+                file.write("\n".join(lines) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(temporary, mode)
+        if owner:
+            try:
+                account = pwd.getpwnam(owner)
+                os.chown(temporary, account.pw_uid, account.pw_gid)
+            except KeyError:
+                pass
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def split_domain_rules(rules):
     """Split rules into mihomo's optimized domain format and classical fallback."""
     domains = []
@@ -1824,6 +1932,7 @@ def main():
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--domain-output", default=DEFAULT_DOMAIN_OUTPUT)
     parser.add_argument("--classical-output", default=DEFAULT_CLASSICAL_OUTPUT)
+    parser.add_argument("--dns-reject-output", default=DEFAULT_DNS_REJECT_OUTPUT)
     parser.add_argument("--mihomo", default="mihomo")
     parser.add_argument("--merge-defaults")
     parser.add_argument("--merge-only", action="store_true")
@@ -1837,7 +1946,9 @@ def main():
         name = os.path.basename(parsed.path).rsplit(".", 1)[0] or parsed.hostname or "custom"
         text = fetch_text(args.check_module_url)
         module = parse_module(text, name, args.check_module_url)
-        if not module["rules"] and not module["hosts"] and not module["stats"]["unported_scripts"]:
+        if (not module["rules"] and not module["hosts"]
+                and not module.get("reject_rules")
+                and not module["stats"]["unported_scripts"]):
             raise SystemExit("URL does not contain a recognized Loon/Egern module")
         stats = dict(module["stats"])
         stats.update({
@@ -1886,15 +1997,33 @@ def main():
         raise SystemExit("MITM rewrites were compiled without any exact hosts")
     if config.get("domain_sources") and not domain["rules"]:
         raise SystemExit("no usable domain adblock rules were compiled")
+    module_reject_rules = compiled.pop("module_reject_rules", [])
+    merged_rules = list(domain["rules"])
+    seen_merged = set(merged_rules)
+    added_module_reject = 0
+    for rule in module_reject_rules:
+        if rule in seen_merged:
+            continue
+        if len(merged_rules) >= MAX_DOMAIN_RULES_TOTAL:
+            raise CompileError(
+                f"compiled domain rules exceed the {MAX_DOMAIN_RULES_TOTAL}-rule limit")
+        seen_merged.add(rule)
+        merged_rules.append(rule)
+        added_module_reject += 1
     compiled["domain_sources"] = domain["sources"]
     compiled["domain_failures"] = domain["failures"]
     compiled["stats"].update(domain["stats"])
-    domains, classical = split_domain_rules(domain["rules"])
+    compiled["stats"]["module_reject_rule_count"] = len(module_reject_rules)
+    compiled["stats"]["domain_rule_count"] = len(merged_rules)
+    domains, classical = split_domain_rules(merged_rules)
     compiled["stats"]["domain_mrs_rule_count"] = len(domains)
     compiled["stats"]["domain_classical_rule_count"] = len(classical)
+    dns_reject_lines = build_mosdns_reject_lines(merged_rules)
+    compiled["stats"]["dns_reject_rule_count"] = len(dns_reject_lines)
     if domains:
         atomic_write_domain_mrs(args.domain_output, domains, args.mihomo)
     atomic_write_provider(args.classical_output, classical)
+    atomic_write_lines(args.dns_reject_output, dns_reject_lines, mode=0o644)
     atomic_write(args.output, compiled)
     print(json.dumps(compiled["stats"], ensure_ascii=False, sort_keys=True))
 

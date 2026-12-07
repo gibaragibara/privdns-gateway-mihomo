@@ -46,6 +46,9 @@ WLOC_HOSTS = ("gs-loc.apple.com", "gs-loc-cn.apple.com")
 ADBLOCK_STATE = "/var/lib/pdg-wloc/adblock.json"
 ADBLOCK_RULES = "/var/lib/pdg-wloc/adblock-rules.json"
 ADBLOCK_DOMAINS = "/etc/mosdns/rules/adblock.txt"
+ADBLOCK_ALLOW_DOMAINS = "/etc/mosdns/rules/adblock_allow.txt"
+ADBLOCK_REJECT_DOMAINS = "/etc/mosdns/rules/adblock_reject.txt"
+ADBLOCK_REJECT_CACHE = "/var/lib/pdg-wloc/adblock-dns-reject.txt"
 ADBLOCK_SOURCES = "/etc/privdns-gateway/adblock-sources.json"
 ADBLOCK_SYNC = "/opt/pdg-bot/sync_adblock.py"
 ADBLOCK_DOMAIN_PROVIDER = "__pdg_adblock_reject"
@@ -1405,17 +1408,40 @@ def _wloc_write_domains(enabled):
     os.chmod(tmp, 0o644)
     os.replace(tmp, WLOC_DOMAINS)
 
-def _adblock_write_domains(enabled):
-    os.makedirs(os.path.dirname(ADBLOCK_DOMAINS), exist_ok=True)
-    tmp = ADBLOCK_DOMAINS + ".tmp"
-    with open(tmp, "w") as f:
-        if enabled:
-            hosts = _adblock_hosts()
-            if hosts:
-                f.write("\n".join("full:" + host for host in hosts) + "\n")
+def _write_text_atomic(path, content):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        if content:
+            f.write(content)
         f.flush(); os.fsync(f.fileno())
     os.chmod(tmp, 0o644)
-    os.replace(tmp, ADBLOCK_DOMAINS)
+    os.replace(tmp, path)
+
+def _adblock_write_domains(enabled):
+    hosts = _adblock_hosts() if enabled else []
+    _write_text_atomic(
+        ADBLOCK_DOMAINS,
+        ("\n".join("full:" + host for host in hosts) + "\n") if hosts else "",
+    )
+    allow_lines = []
+    reject_content = ""
+    if enabled:
+        payload = _adblock_rules()
+        if isinstance(payload, dict):
+            raw_allow = payload.get("allow_domains", [])
+            if isinstance(raw_allow, list):
+                allow_lines = [str(item).strip() for item in raw_allow if str(item).strip()]
+        try:
+            with open(ADBLOCK_REJECT_CACHE, encoding="utf-8") as f:
+                reject_content = f.read()
+        except OSError:
+            reject_content = ""
+    _write_text_atomic(
+        ADBLOCK_ALLOW_DOMAINS,
+        ("\n".join(allow_lines) + "\n") if allow_lines else "",
+    )
+    _write_text_atomic(ADBLOCK_REJECT_DOMAINS, reject_content)
 
 def _mitm_set_service(enabled):
     if enabled:
@@ -1486,7 +1512,8 @@ def _adblock_sync_rules():
         result = sh(["python3", ADBLOCK_SYNC, "--sources", ADBLOCK_SOURCES,
                      "--output", ADBLOCK_RULES,
                      "--domain-output", ADBLOCK_DOMAIN_PROVIDER_FILE,
-                     "--classical-output", ADBLOCK_CLASSICAL_PROVIDER_FILE],
+                     "--classical-output", ADBLOCK_CLASSICAL_PROVIDER_FILE,
+                     "--dns-reject-output", ADBLOCK_REJECT_CACHE],
                     timeout=timeout)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return False, f"规则同步失败: {exc}"

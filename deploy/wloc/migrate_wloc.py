@@ -21,6 +21,16 @@ ADBLOCK_DOMAIN_PLUGIN = """  # 声明式去广告精确主机集由 bot 同步�
     args: { files: [\"/etc/mosdns/rules/adblock.txt\"] }
 """
 
+ADBLOCK_REJECT_DOMAIN_PLUGINS = """  # 纯广告域名 DNS 拦截放行集(插件 DIRECT/PROXY 豁免 + 排除主机 + 自定义直连)。
+  - tag: geosite_adblock_allow
+    type: domain_set
+    args: { files: [\"/etc/mosdns/rules/adblock_allow.txt\",\"/etc/mosdns/rules/custom_direct.txt\"] }
+  # 纯广告域名 DNS 拦截集(在 geosite_cn 之前拦截国内/海外广告 SDK 与 HTTPDNS；空文件=关闭)。
+  - tag: geosite_adblock_reject
+    type: domain_set
+    args: { files: [\"/etc/mosdns/rules/adblock_reject.txt\"] }
+"""
+
 FORCE_PROXY_DOMAIN_PLUGIN = """  # 强制网关透明转发域名(例如 APNs): 只引流, 不进入 MITM。
   - tag: geosite_force_proxy
     type: domain_set
@@ -55,6 +65,13 @@ FORCE_PROXY_DISPATCH = """      - matches: qname $geosite_force_proxy
         exec: goto wloc_sequence
 """
 
+ADBLOCK_REJECT_DISPATCH = """      - matches:
+          - "!qname $geosite_adblock_allow"
+          - qname $geosite_adblock_reject
+        exec: reject 3
+      - exec: jump has_resp
+"""
+
 
 def migrate_text(text):
     markers = ("- tag: geosite_wloc", "- tag: wloc_sequence", "qname $geosite_wloc")
@@ -86,13 +103,16 @@ def migrate_text(text):
             migrated = migrated.replace(old, new, 1)
         changed = True
 
-    adblock_markers = ("- tag: geosite_adblock", "qname $geosite_adblock")
+    adblock_markers = ("- tag: geosite_adblock\n", "qname $geosite_adblock\n")
     adblock_present = [marker in migrated for marker in adblock_markers]
     if any(adblock_present) and not all(adblock_present):
         raise ValueError("mosdns adblock migration is only partially present; refusing a mixed config")
     if not any(adblock_present):
+        anchor = (ADBLOCK_REJECT_DOMAIN_PLUGINS
+                  if ADBLOCK_REJECT_DOMAIN_PLUGINS in migrated
+                  else "  - tag: geosite_cn\n")
         replacements = (
-            ("  - tag: geosite_cn\n", ADBLOCK_DOMAIN_PLUGIN + "  - tag: geosite_cn\n"),
+            (anchor, ADBLOCK_DOMAIN_PLUGIN + anchor),
             (DISPATCH, ADBLOCK_DISPATCH + DISPATCH),
         )
         for old, new in replacements:
@@ -102,7 +122,7 @@ def migrate_text(text):
         changed = True
     if not all(marker in migrated for marker in markers + adblock_markers):
         raise ValueError("mosdns MITM migration validation failed")
-    force_markers = ("- tag: geosite_force_proxy", "qname $geosite_force_proxy")
+    force_markers = ("- tag: geosite_force_proxy\n", "qname $geosite_force_proxy\n")
     force_present = [marker in migrated for marker in force_markers]
     if any(force_present) and not all(force_present):
         raise ValueError("mosdns force-proxy migration is only partially present; refusing a mixed config")
@@ -118,6 +138,27 @@ def migrate_text(text):
         changed = True
     if not all(marker in migrated for marker in markers + adblock_markers + force_markers):
         raise ValueError("mosdns force-proxy migration validation failed")
+    reject_markers = (
+        "- tag: geosite_adblock_allow\n",
+        "- tag: geosite_adblock_reject\n",
+        '"!qname $geosite_adblock_allow"\n',
+        "qname $geosite_adblock_reject\n",
+    )
+    reject_present = [marker in migrated for marker in reject_markers]
+    if any(reject_present) and not all(reject_present):
+        raise ValueError("mosdns adblock-reject migration is only partially present; refusing a mixed config")
+    if not any(reject_present):
+        replacements = (
+            ("  - tag: geosite_cn\n", ADBLOCK_REJECT_DOMAIN_PLUGINS + "  - tag: geosite_cn\n"),
+            (DISPATCH, DISPATCH + ADBLOCK_REJECT_DISPATCH),
+        )
+        for old, new in replacements:
+            if migrated.count(old) != 1:
+                raise ValueError(f"unexpected adblock-reject config marker count for {old.strip()!r}")
+            migrated = migrated.replace(old, new, 1)
+        changed = True
+    if not all(marker in migrated for marker in markers + adblock_markers + force_markers + reject_markers):
+        raise ValueError("mosdns adblock-reject migration validation failed")
     return migrated, changed
 
 

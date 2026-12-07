@@ -582,4 +582,46 @@ assert by_action["response-body-json-del"]["arguments"]["values"] == ["data.ad",
 assert by_action["mock-response-body"]["arguments"]["base64"] is True
 assert by_action["response-header-add"]["arguments"]["values"] == ["grpc-status", "0"]
 
+# Module [Rule] extraction: REJECT enters reject_rules; DIRECT/PROXY enters allow_domains.
+RULE_ONLY_MODULE = r'''
+#!name=rule-only-test
+[Rule]
+DOMAIN, sdk.ads.example.com, REJECT // inline comment
+DOMAIN-SUFFIX, track.example.com, REJECT-DROP
+DOMAIN-KEYWORD, adtracker, REJECT
+DOMAIN-KEYWORD, ad, REJECT
+IP-CIDR, 198.51.100.5/32, REJECT, no-resolve
+DOMAIN, login.track.example.com, DIRECT
+DOMAIN-SUFFIX, safe.example.org, PROXY
+USER-AGENT, "BadSDK*", REJECT
+'''
+parsed_rules = sync.parse_module(RULE_ONLY_MODULE, "rule-only", "https://example.com/r.lpx")
+assert parsed_rules["reject_rules"] == [
+    "DOMAIN,sdk.ads.example.com",
+    "DOMAIN-SUFFIX,track.example.com",
+    "DOMAIN-KEYWORD,adtracker",
+    "DOMAIN-KEYWORD,ad",
+    "IP-CIDR,198.51.100.5/32,no-resolve",
+]
+assert parsed_rules["allow_domains"] == [
+    "full:login.track.example.com",
+    "domain:safe.example.org",
+]
+mos_lines = sync.build_mosdns_reject_lines(parsed_rules["reject_rules"] + ["DOMAIN-WILDCARD,*.wild.example.net"])
+assert mos_lines == [
+    "full:sdk.ads.example.com",
+    "domain:track.example.com",
+    "keyword:adtracker",
+    "domain:wild.example.net",
+], f"unexpected mosdns reject lines: {mos_lines}"
+
+compiled_rule_only = sync.compile_sources(
+    {"sources": [{"name": "r", "url": "https://example.com/r.lpx"}],
+     "mitm_exclude_hosts": ["keep.example.com"]},
+    fetcher=lambda _url: RULE_ONLY_MODULE,
+)
+assert compiled_rule_only["module_reject_rules"] == parsed_rules["reject_rules"]
+assert "full:keep.example.com" in compiled_rule_only["allow_domains"]
+assert "full:login.track.example.com" in compiled_rule_only["allow_domains"]
+
 print("adblock-sync regression OK")

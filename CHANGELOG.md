@@ -2,6 +2,12 @@
 
 本项目无正式版本号,按日期记录主要变化;完整提交见 git 历史。
 
+## 2026-12-08 — v1.5.0(DNS 层纯广告拦截与插件 `[Rule]` 解析)
+
+- `sync_adblock.py` 新增解析 `.lpx` 插件中的 `[Rule]` 段：将 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-WILDCARD` / `DOMAIN-KEYWORD` / `IP-CIDR` 的 `REJECT*` 规则合入统一拦截库，同时提取插件内显式 `DIRECT`/`PROXY` 域名豁免（如短信登录校验域名）以及 `mitm_exclude_hosts` 写入 `allow_domains`。
+- 新增 `mosdns` DNS 层纯广告拦截分支（`geosite_adblock_reject` + `geosite_adblock_allow`），位于 `geosite_adblock`（路径级 MITM 精确主机）之后、`geosite_cn` 之前：对未在豁免集内的广告 SDK / 追踪 / HTTPDNS 域名直接返回 `NXDOMAIN`（`reject 3`），彻底堵住国内广告域命中 `geosite_cn` 绕过 `mihomo` 直连漏网的问题；同时支持 `custom_direct.txt` 随时放行误杀域名。
+- `migrate_wloc.py`、`install.sh`、`pdg.sh`、`pdg-bot.py` 全生命周期接入 `adblock_reject.txt` / `adblock_allow.txt`（开启同步、关闭清空、升级自动迁移、快照精确回滚）。
+
 ## 2026-12-07 — v1.4.9(共享 MITM 规则解析与 jq 兼容性修复)
 
 - 合入 Loon 3.5 JS 风格 `[Rewrite]`/`[Script]` 解析支持与 Bot 朴素域名列表规则集解析，保持与生产环境一致；空 `response.json.jq("")` 视为 no-op 不再误报不支持。

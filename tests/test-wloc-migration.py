@@ -18,9 +18,11 @@ assert not changed and ready == current
 
 legacy = current.replace(migration.DOMAIN_PLUGIN, "", 1)
 legacy = legacy.replace(migration.ADBLOCK_DOMAIN_PLUGIN, "", 1)
+legacy = legacy.replace(migration.ADBLOCK_REJECT_DOMAIN_PLUGINS, "", 1)
 legacy = legacy.replace(migration.FORCE_PROXY_DOMAIN_PLUGIN, "", 1)
 legacy = legacy.replace(migration.SEQUENCE_PLUGIN, "", 1)
 legacy = legacy.replace(migration.ADBLOCK_DISPATCH, "", 1)
+legacy = legacy.replace(migration.ADBLOCK_REJECT_DISPATCH, "", 1)
 legacy = legacy.replace(migration.FORCE_PROXY_DISPATCH, "", 1)
 legacy = legacy.replace(migration.DISPATCH, "", 1)
 assert "geosite_wloc" not in legacy and "wloc_sequence" not in legacy
@@ -63,5 +65,18 @@ except ValueError as exc:
     assert "force-proxy" in str(exc)
 else:
     raise AssertionError("partial force-proxy migration must be rejected")
+
+pre_reject = current.replace(migration.ADBLOCK_REJECT_DOMAIN_PLUGINS, "", 1)
+pre_reject = pre_reject.replace(migration.ADBLOCK_REJECT_DISPATCH, "", 1)
+migrated, changed = migration.migrate_text(pre_reject)
+assert changed and migrated == current
+
+try:
+    migration.migrate_text(pre_reject.replace(
+        "  - tag: geosite_cn\n", migration.ADBLOCK_REJECT_DOMAIN_PLUGINS + "  - tag: geosite_cn\n", 1))
+except ValueError as exc:
+    assert "adblock-reject" in str(exc)
+else:
+    raise AssertionError("partial adblock-reject migration must be rejected")
 
 print("wloc-migration regression OK")

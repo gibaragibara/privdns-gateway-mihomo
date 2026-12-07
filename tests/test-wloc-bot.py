@@ -50,6 +50,10 @@ with tempfile.TemporaryDirectory() as td:
     bot.ADBLOCK_STATE = str(root / "adblock.json")
     bot.ADBLOCK_RULES = str(root / "adblock-rules.json")
     bot.ADBLOCK_DOMAINS = str(root / "adblock.txt")
+    bot.ADBLOCK_ALLOW_DOMAINS = str(root / "adblock_allow.txt")
+    bot.ADBLOCK_REJECT_DOMAINS = str(root / "adblock_reject.txt")
+    bot.ADBLOCK_REJECT_CACHE = str(root / "adblock-dns-reject.txt")
+    Path(bot.ADBLOCK_REJECT_CACHE).write_text("domain:sdk.ads.example\nkeyword:adtrack\n", encoding="utf-8")
     bot.ADBLOCK_SOURCES = str(root / "adblock-sources.json")
     bot.ADBLOCK_DOMAIN_PROVIDER_FILE = str(root / "adblock-provider.mrs")
     bot.ADBLOCK_CLASSICAL_PROVIDER_FILE = str(root / "adblock-classical.yaml")
@@ -380,12 +384,15 @@ with tempfile.TemporaryDirectory() as td:
     ok, _ = bot.enable_adblock()
     assert ok and bot._adblock_active()
     assert Path(bot.ADBLOCK_DOMAINS).read_text() == "full:ads.example.com\n"
+    assert Path(bot.ADBLOCK_REJECT_DOMAINS).read_text() == "domain:sdk.ads.example\nkeyword:adtrack\n"
     assert events == [("service", True), ("mihomo", True), ("mosdns", True)]
 
     events.clear()
     ok, _ = bot.disable_adblock()
     assert ok and not bot._adblock_active()
     assert Path(bot.ADBLOCK_DOMAINS).read_text() == ""
+    assert Path(bot.ADBLOCK_REJECT_DOMAINS).read_text() == ""
+    assert Path(bot.ADBLOCK_ALLOW_DOMAINS).read_text() == ""
     assert events == [("mosdns", True), ("mihomo", True), ("service", False)]
 
     class Result:

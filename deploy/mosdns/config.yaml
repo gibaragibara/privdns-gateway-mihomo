@@ -37,6 +37,14 @@ plugins:
   - tag: geosite_adblock
     type: domain_set
     args: { files: ["/etc/mosdns/rules/adblock.txt"] }
+  # 纯广告域名 DNS 拦截放行集(插件 DIRECT/PROXY 豁免 + 排除主机 + 自定义直连)。
+  - tag: geosite_adblock_allow
+    type: domain_set
+    args: { files: ["/etc/mosdns/rules/adblock_allow.txt","/etc/mosdns/rules/custom_direct.txt"] }
+  # 纯广告域名 DNS 拦截集(在 geosite_cn 之前拦截国内/海外广告 SDK 与 HTTPDNS；空文件=关闭)。
+  - tag: geosite_adblock_reject
+    type: domain_set
+    args: { files: ["/etc/mosdns/rules/adblock_reject.txt"] }
   - tag: geosite_cn
     type: domain_set
     args: { files: ["/etc/mosdns/rules/geosite_cn.txt","/etc/mosdns/rules/geosite_apple.txt","/etc/mosdns/rules/custom_direct.txt"] }
@@ -88,6 +96,11 @@ plugins:
         exec: goto wloc_sequence
       - matches: qname $geosite_wloc
         exec: goto wloc_sequence
+      - matches:
+          - "!qname $geosite_adblock_allow"
+          - qname $geosite_adblock_reject
+        exec: reject 3
+      - exec: jump has_resp
       - matches: qname $geosite_cn
         exec: $ecs_china
       - matches: qname $geosite_cn

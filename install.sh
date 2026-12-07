@@ -246,6 +246,10 @@ fi
   || : > /etc/mosdns/rules/wloc.txt       # WLOC 两域名(空=Apple 定位不进共享 MITM)
 [[ -f /etc/mosdns/rules/adblock.txt ]] \
   || : > /etc/mosdns/rules/adblock.txt    # 声明式去广告精确主机(空=关闭)
+[[ -f /etc/mosdns/rules/adblock_allow.txt ]] \
+  || : > /etc/mosdns/rules/adblock_allow.txt # 纯广告 DNS 拦截放行豁免(空=关闭)
+[[ -f /etc/mosdns/rules/adblock_reject.txt ]] \
+  || : > /etc/mosdns/rules/adblock_reject.txt # 纯广告域名 DNS 拦截集(空=关闭)
 [[ -f /etc/mosdns/rules/force_proxy.txt ]] \
   || : > /etc/mosdns/rules/force_proxy.txt # 强制网关透明转发域名(空=关闭)
 # WhatsApp 无 SNI: 返回真实 A(不劫持); 模板随仓库, 缺则建默认
